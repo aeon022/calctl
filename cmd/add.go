@@ -28,6 +28,7 @@ var (
 	addRepeat   string
 	addCount    int
 	addUntil    string
+	addEndDate  string
 )
 
 var addCmd = &cobra.Command{
@@ -43,6 +44,7 @@ manually in Calendar.app.`,
 	Example: `  calctl add "Zahnarzt" --date 2026-07-05 --time 10:00 --duration 1h --cal Privat
   calctl add "Team Call" --date 2026-07-07 --time 14:00 --duration 30min --loc Zoom
   calctl add "Urlaub" --date 2026-08-01 --all-day
+  calctl add "Urlaub" --date 2026-08-01 --end-date 2026-08-14 --all-day
   calctl add "Standup" --date 2026-08-04 --time 09:00 --duration 15min --repeat weekly --count 10`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -61,6 +63,16 @@ manually in Calendar.app.`,
 		if addAllDay {
 			start = day
 			end = day.Add(24*time.Hour - time.Second)
+			if addEndDate != "" {
+				last, err := dateutil.ParseDateArg(addEndDate)
+				if err != nil {
+					return fmt.Errorf("invalid --end-date %q (use YYYY-MM-DD)", addEndDate)
+				}
+				if dateutil.StartOfDay(last).Before(day) {
+					return fmt.Errorf("--end-date must not be before --date")
+				}
+				end = dateutil.StartOfDay(last).Add(24*time.Hour - time.Second)
+			}
 		} else {
 			// parse time
 			timeStr := addTime
@@ -81,6 +93,17 @@ manually in Calendar.app.`,
 				dur = 60 * time.Minute
 			}
 			end = start.Add(dur)
+			if addEndDate != "" {
+				last, err := dateutil.ParseDateArg(addEndDate)
+				if err != nil {
+					return fmt.Errorf("invalid --end-date %q (use YYYY-MM-DD)", addEndDate)
+				}
+				// multi-day timed event: ends on --end-date at the same clock time as the duration would give
+				end = time.Date(last.Year(), last.Month(), last.Day(), end.Hour(), end.Minute(), 0, 0, loc)
+				if !end.After(start) {
+					return fmt.Errorf("--end-date must not be before --date")
+				}
+			}
 		}
 
 		calName := addCal
@@ -150,6 +173,9 @@ manually in Calendar.app.`,
 		if addAllDay {
 			timeRange = "all day"
 		}
+		if addEndDate != "" {
+			timeRange += " → " + end.Format("Mon, Jan 02")
+		}
 		calSuffix := ""
 		if calName != "" {
 			calSuffix = "  [" + calName + "]"
@@ -211,6 +237,7 @@ func init() {
 	addCmd.Flags().BoolVar(&addAllDay, "all-day", false, "All-day event")
 	addCmd.Flags().StringVar(&addRepeat, "repeat", "", "Recurrence: daily, weekly, monthly, or yearly")
 	addCmd.Flags().IntVar(&addCount, "count", 0, "Number of occurrences (with --repeat; mutually exclusive with --until)")
+	addCmd.Flags().StringVar(&addEndDate, "end-date", "", "Last day of a multi-day event, inclusive (YYYY-MM-DD)")
 	addCmd.Flags().StringVar(&addUntil, "until", "", "Last occurrence date YYYY-MM-DD (with --repeat; mutually exclusive with --count)")
 
 	rootCmd.AddCommand(addCmd)
