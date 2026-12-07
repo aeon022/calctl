@@ -1,6 +1,7 @@
 package calendar
 
 import (
+	"encoding/base64"
 	"fmt"
 	"github.com/aeon022/missionctl-core/applescript"
 	"os"
@@ -167,22 +168,23 @@ func createEvent(e *models.Event) error {
 	return err
 }
 
-// deleteScript removes events by exact title + start. It reads one
-// "ISO-start<TAB>title" line per target from stdin and prints, per target,
-// the number removed or "ERR <reason>". EventKit asks the calendar store for
-// one day's events, where AppleScript's "every event of c whose ..." walked
-// every calendar's whole history (minutes per delete).
+// deleteScript removes events by exact calendar + title + start. It reads one
+// "ISO-start<TAB>base64(calendar)<TAB>base64(title)" line per target from stdin
+// and prints, per target, the number removed or "ERR <reason>". EventKit asks
+// the calendar store for one day's events, where AppleScript walked every
+// calendar's whole history (minutes per delete).
 const deleteScript = `
 import EventKit
 import Foundation
 
 let fmt = ISO8601DateFormatter()
 fmt.formatOptions = [.withInternetDateTime]
-var targets: [(Date, String)] = []
+func dec(_ s: Substring) -> String? { Data(base64Encoded: String(s)).flatMap { String(data: $0, encoding: .utf8) } }
+var targets: [(Date, String, String)] = []
 while let line = readLine() {
-    let p = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
-    guard p.count == 2, let d = fmt.date(from: String(p[0])) else { fputs("bad input\n", stderr); exit(1) }
-    targets.append((d, String(p[1])))
+    let p = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+    guard p.count == 3, let d = fmt.date(from: String(p[0])), let cal = dec(p[1]), let title = dec(p[2]) else { fputs("bad input\n", stderr); exit(1) }
+    targets.append((d, cal, title))
 }
 
 let store = EKEventStore()
@@ -190,12 +192,13 @@ let sema = DispatchSemaphore(value: 0)
 store.requestFullAccessToEvents { granted, _ in
     defer { sema.signal() }
     guard granted else { fputs("Calendar access denied\n", stderr); exit(1) }
-    for (start, title) in targets {
+    for (start, cal, title) in targets {
         let pred = store.predicateForEvents(withStart: start.addingTimeInterval(-1), end: start.addingTimeInterval(86400), calendars: nil)
         var n = 0
         var failure = ""
         for evt in store.events(matching: pred) where evt.title == title && abs(evt.startDate.timeIntervalSince(start)) < 1 {
             if let c = evt.calendar, c.type == .birthday || c.type == .subscription { continue }
+            if !cal.isEmpty && evt.calendar?.title != cal { continue }
             do { try store.remove(evt, span: .thisEvent, commit: true); n += 1 }
             catch { failure = error.localizedDescription }
         }
@@ -205,11 +208,10 @@ store.requestFullAccessToEvents { granted, _ in
 sema.wait()
 `
 
-// deleteEvent removes one event, matched by title + start time in every
-// calendar — a stored/derived Calendar value may be empty or renamed, so it
-// is deliberately not part of the match. "Nothing matched" is an error, so
-// callers can tell a real deletion from a silent no-op. Only the matching
-// occurrence of a recurring event is removed.
+// deleteEvent removes one event, matched by calendar + title + start: a
+// stranger's invite with the same title and time in another calendar must not
+// take the real one with it. Only an event without a stored calendar name is
+// matched in every calendar. "Nothing matched" is an error.
 func deleteEvent(e *models.Event) error {
 	return deleteEvents([]*models.Event{e})[0]
 }
@@ -226,8 +228,7 @@ func deleteEvents(events []*models.Event) []error {
 	}
 	var in strings.Builder
 	for _, e := range events {
-		title := strings.NewReplacer("\n", " ", "\r", " ").Replace(e.Title)
-		fmt.Fprintf(&in, "%s\t%s\n", e.StartTime.Format("2006-01-02T15:04:05-07:00"), title)
+		in.WriteString(deleteLine(e))
 	}
 	script := filepath.Join(filepath.Dir(scriptPath()), "delete_events.swift")
 	if err := os.MkdirAll(filepath.Dir(script), 0755); err != nil {
@@ -247,6 +248,11 @@ func deleteEvents(events []*models.Event) []error {
 	return parseDeleteResult(string(out), events)
 }
 
+func deleteLine(e *models.Event) string {
+	b64 := base64.StdEncoding.EncodeToString
+	return fmt.Sprintf("%s\t%s\t%s\n", e.StartTime.Format("2006-01-02T15:04:05-07:00"), b64([]byte(e.Calendar)), b64([]byte(e.Title)))
+}
+
 func parseDeleteResult(out string, events []*models.Event) []error {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	errs := make([]error, len(events))
@@ -259,7 +265,7 @@ func parseDeleteResult(out string, events []*models.Event) []error {
 		case strings.HasPrefix(res, "ERR "):
 			errs[i] = fmt.Errorf("delete %q: %s", e.Title, res[4:])
 		case res == "" || res == "0":
-			errs[i] = fmt.Errorf("no matching event found in any calendar (title %q, start %s)", e.Title, e.StartTime.Format("2006-01-02T15:04:05"))
+			errs[i] = fmt.Errorf("no matching event found (calendar %q, title %q, start %s)", e.Calendar, e.Title, e.StartTime.Format("2006-01-02T15:04:05"))
 		}
 	}
 	return errs
@@ -482,7 +488,7 @@ func buildCreateScript(e *models.Event) string {
 
 func parseEvents(raw string) []models.Event {
 	var events []models.Event
-	blocks := strings.Split(raw, "---EVENT---")
+	blocks := strings.Split(clean(strings.ReplaceAll(raw, "\r", "\n")), "---EVENT---")
 
 	for _, block := range blocks {
 		block = strings.TrimSpace(block)

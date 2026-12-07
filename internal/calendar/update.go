@@ -59,6 +59,9 @@ var UpdateEvent = updateEvent
 func updateEvent(old, n *models.Event) error {
 	if n.Calendar != old.Calendar {
 		// Calendar.app cannot move an event between calendars: create the copy, then remove the original.
+		if old.Calendar == "" {
+			return fmt.Errorf("cannot move %q: its current calendar is unknown, sync first", old.Title)
+		}
 		if err := CreateEvent(n); err != nil {
 			return err
 		}
