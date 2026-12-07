@@ -168,11 +168,11 @@ func createEvent(e *models.Event) error {
 	return err
 }
 
-// deleteScript removes events by exact calendar + title + start. It reads one
-// "ISO-start<TAB>base64(calendar)<TAB>base64(title)" line per target from stdin
-// and prints, per target, the number removed or "ERR <reason>". EventKit asks
-// the calendar store for one day's events, where AppleScript walked every
-// calendar's whole history (minutes per delete).
+// deleteScript removes exactly one event per input line, found by EventKit
+// identifier + start, else by calendar + title + start; several candidates are
+// refused. Line: "ISO-start<TAB>b64(calendar)<TAB>b64(title)<TAB>b64(id)".
+// EventKit asks for one day's events, where AppleScript walked every calendar's
+// whole history (minutes per delete).
 const deleteScript = `
 import EventKit
 import Foundation
@@ -180,11 +180,16 @@ import Foundation
 let fmt = ISO8601DateFormatter()
 fmt.formatOptions = [.withInternetDateTime]
 func dec(_ s: Substring) -> String? { Data(base64Encoded: String(s)).flatMap { String(data: $0, encoding: .utf8) } }
-var targets: [(Date, String, String)] = []
+// the cache holds titles without control characters, so compare like with like
+func norm(_ s: String) -> String {
+    String(String.UnicodeScalarView(s.unicodeScalars.filter { $0.properties.generalCategory != .control }))
+        .trimmingCharacters(in: .whitespaces)
+}
+var targets: [(Date, String, String, String)] = []
 while let line = readLine() {
-    let p = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
-    guard p.count == 3, let d = fmt.date(from: String(p[0])), let cal = dec(p[1]), let title = dec(p[2]) else { fputs("bad input\n", stderr); exit(1) }
-    targets.append((d, cal, title))
+    let p = line.split(separator: "\t", maxSplits: 3, omittingEmptySubsequences: false)
+    guard p.count == 4, let d = fmt.date(from: String(p[0])), let cal = dec(p[1]), let title = dec(p[2]), let uid = dec(p[3]) else { fputs("bad input\n", stderr); exit(1) }
+    targets.append((d, cal, title, uid))
 }
 
 let store = EKEventStore()
@@ -192,17 +197,26 @@ let sema = DispatchSemaphore(value: 0)
 store.requestFullAccessToEvents { granted, _ in
     defer { sema.signal() }
     guard granted else { fputs("Calendar access denied\n", stderr); exit(1) }
-    for (start, cal, title) in targets {
+    for (start, cal, title, uid) in targets {
         let pred = store.predicateForEvents(withStart: start.addingTimeInterval(-1), end: start.addingTimeInterval(86400), calendars: nil)
-        var n = 0
-        var failure = ""
-        for evt in store.events(matching: pred) where evt.title == title && abs(evt.startDate.timeIntervalSince(start)) < 1 {
-            if let c = evt.calendar, c.type == .birthday || c.type == .subscription { continue }
-            if !cal.isEmpty && evt.calendar?.title != cal { continue }
-            do { try store.remove(evt, span: .thisEvent, commit: true); n += 1 }
-            catch { failure = error.localizedDescription }
+        let atStart = store.events(matching: pred).filter { evt in
+            if let c = evt.calendar, c.type == .birthday || c.type == .subscription { return false }
+            return abs(evt.startDate.timeIntervalSince(start)) < 1
         }
-        print(n == 0 && !failure.isEmpty ? "ERR \(failure)" : "\(n)")
+        var found = uid.isEmpty ? [] : atStart.filter { $0.eventIdentifier == uid }
+        if found.isEmpty {
+            found = atStart.filter { evt in
+                norm(evt.title ?? "") == norm(title)
+                    && (cal.isEmpty || norm(evt.calendar?.title ?? "").caseInsensitiveCompare(norm(cal)) == .orderedSame)
+            }
+        }
+        if found.count > 1 {
+            print("ERR \(found.count) events match, delete it in Calendar")
+            continue
+        }
+        guard let evt = found.first else { print("0"); continue }
+        do { try store.remove(evt, span: .thisEvent, commit: true); print("1") }
+        catch { print("ERR \(error.localizedDescription)") }
     }
 }
 sema.wait()
@@ -250,7 +264,7 @@ func deleteEvents(events []*models.Event) []error {
 
 func deleteLine(e *models.Event) string {
 	b64 := base64.StdEncoding.EncodeToString
-	return fmt.Sprintf("%s\t%s\t%s\n", e.StartTime.Format("2006-01-02T15:04:05-07:00"), b64([]byte(e.Calendar)), b64([]byte(e.Title)))
+	return fmt.Sprintf("%s\t%s\t%s\t%s\n", e.StartTime.Format("2006-01-02T15:04:05-07:00"), b64([]byte(e.Calendar)), b64([]byte(e.Title)), b64([]byte(e.ExternalID)))
 }
 
 func parseDeleteResult(out string, events []*models.Event) []error {

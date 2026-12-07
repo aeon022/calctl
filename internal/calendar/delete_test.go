@@ -17,7 +17,7 @@ func TestParseDeleteResult(t *testing.T) {
 
 func TestDeleteLineCarriesCalendar(t *testing.T) {
 	got := deleteLine(&models.Event{Title: "a\nb", Calendar: "Privat"})
-	if strings.Count(got, "\n") != 1 || !strings.Contains(got, "\tUHJpdmF0\t") {
+	if strings.Count(got, "\n") != 1 || !strings.Contains(got, "\tUHJpdmF0\t") || strings.Count(got, "\t") != 3 {
 		t.Fatalf("%q", got)
 	}
 }

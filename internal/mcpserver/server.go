@@ -165,7 +165,7 @@ func toolDeleteEvents() mcp.Tool {
 			mcp.Description("Events to delete"),
 			mcp.Items(map[string]any{
 				"type":       "object",
-				"properties": map[string]any{"title": map[string]any{"type": "string"}, "date": map[string]any{"type": "string", "description": "YYYY-MM-DD"}},
+				"properties": map[string]any{"title": map[string]any{"type": "string"}, "date": map[string]any{"type": "string", "description": "YYYY-MM-DD"}, "calendar": map[string]any{"type": "string", "description": "needed if the title exists in several calendars"}},
 				"required":   []string{"title", "date"},
 			}),
 		),
@@ -175,8 +175,9 @@ func toolDeleteEvents() mcp.Tool {
 func handleDeleteEvents(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	var args struct {
 		Events []struct {
-			Title string `json:"title"`
-			Date  string `json:"date"`
+			Title    string `json:"title"`
+			Date     string `json:"date"`
+			Calendar string `json:"calendar"`
 		} `json:"events"`
 	}
 	if err := req.BindArguments(&args); err != nil || len(args.Events) == 0 {
@@ -200,14 +201,20 @@ func handleDeleteEvents(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		found := false
+		var matches []*models.Event
+		calendars := map[string]bool{}
 		for i := range events {
-			if events[i].Title == a.Title {
-				targets = append(targets, &events[i])
-				found = true
+			if events[i].Title == a.Title && (a.Calendar == "" || events[i].Calendar == a.Calendar) {
+				matches = append(matches, &events[i])
+				calendars[events[i].Calendar] = true
 			}
 		}
-		if !found {
+		if len(calendars) > 1 {
+			report = append(report, fmt.Sprintf("Skipped %q on %s: it is in several calendars, name one", a.Title, a.Date))
+			continue
+		}
+		targets = append(targets, matches...)
+		if len(matches) == 0 {
 			report = append(report, fmt.Sprintf("Not found: %q on %s", a.Title, a.Date))
 		}
 	}
