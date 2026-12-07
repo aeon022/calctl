@@ -167,7 +167,30 @@ func (s *Store) ListEvents(ctx context.Context, from, to time.Time) ([]models.Ev
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEvents(rows)
+	events, err := scanEvents(rows)
+	return dedupe(events), err
+}
+
+// dedupe hides copies of one event that several accounts deliver (typically
+// public holidays): same calendar name, title, start and end.
+func dedupe(events []models.Event) []models.Event {
+	seen := map[string]bool{}
+	out := events[:0]
+	for _, e := range events {
+		k := e.Calendar + "\x00" + e.Title + "\x00" + e.StartTime.String() + "\x00" + e.EndTime.String()
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// DeleteTwins drops the cached event and every copy dedupe would hide behind it.
+func (s *Store) DeleteTwins(ctx context.Context, e *models.Event) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE id = ? OR (calendar = ? AND title = ? AND start_time = ? AND end_time = ?)`,
+		e.ID, e.Calendar, e.Title, e.StartTime.UTC().Format(time.RFC3339), e.EndTime.UTC().Format(time.RFC3339))
+	return err
 }
 
 func (s *Store) DeleteByID(ctx context.Context, id string) error {

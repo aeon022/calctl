@@ -143,6 +143,7 @@ var (
 	CreateEvent  = createEvent
 	CreateEvents = createEvents
 	DeleteEvent  = deleteEvent
+	DeleteEvents = deleteEvents
 )
 
 // createEvent creates a new event in Apple Calendar via AppleScript.
@@ -166,54 +167,102 @@ func createEvent(e *models.Event) error {
 	return err
 }
 
-// DeleteEvent removes an event from Apple Calendar by matching title + start
-// time, searching every calendar across all accounts rather than requiring
-// e.Calendar to exactly match an existing calendar name — a stored/derived
-// Calendar value ("" falling back to a guessed default, or one that's since
-// been renamed) previously meant the delete silently matched nothing and
-// left the real event behind untouched while the caller believed it had
-// succeeded. Returns an error if no matching event was found anywhere, so
-// callers can tell a real deletion from a silent no-op.
-//
-// KNOWN LIMITATION, confirmed by direct testing while adding recurring-event
-// support (models.Event.Recurrence): Calendar.app's AppleScript `delete`
-// command does not reliably remove a *recurring* event — reproduced with a
-// disposable test event (FREQ=DAILY;COUNT=2): `delete` returned success
-// (deletedCount > 0, no error) but the event was still present on every
-// re-query, including after quitting and relaunching Calendar.app, clearing
-// the event's recurrence property first, deleting by exact uid instead of a
-// whose-clause match, and a bulk `delete (every event whose ...)` — none of
-// it took effect. This is a Calendar.app/EventKit AppleScript-bridge
-// limitation, not something fixable from calctl's side. A recurring event
-// created via `calctl add --repeat` may need to be deleted manually in
-// Calendar.app if this function reports success but the event persists.
-func deleteEvent(e *models.Event) error {
-	startISO := e.StartTime.Format("2006-01-02T15:04:05")
-	escapedTitle := applescript.Escape(e.Title)
+// deleteScript removes events by exact title + start. It reads one
+// "ISO-start<TAB>title" line per target from stdin and prints, per target,
+// the number removed or "ERR <reason>". EventKit asks the calendar store for
+// one day's events, where AppleScript's "every event of c whose ..." walked
+// every calendar's whole history (minutes per delete).
+const deleteScript = `
+import EventKit
+import Foundation
 
-	script := fmt.Sprintf(`
-%s
-set deletedCount to 0
-tell application "Calendar"
-	repeat with c in calendars
-		set evts to (every event of c whose summary = "%s" and start date = targetDate)
-		repeat with e in evts
-			delete e
-			set deletedCount to deletedCount + 1
-		end repeat
-	end repeat
-	reload calendars
-end tell
-return deletedCount as string
-`, appleScriptSetDate("targetDate", e.StartTime), escapedTitle)
-	out, err := applescript.Run(script)
+let fmt = ISO8601DateFormatter()
+fmt.formatOptions = [.withInternetDateTime]
+var targets: [(Date, String)] = []
+while let line = readLine() {
+    let p = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+    guard p.count == 2, let d = fmt.date(from: String(p[0])) else { fputs("bad input\n", stderr); exit(1) }
+    targets.append((d, String(p[1])))
+}
+
+let store = EKEventStore()
+let sema = DispatchSemaphore(value: 0)
+store.requestFullAccessToEvents { granted, _ in
+    defer { sema.signal() }
+    guard granted else { fputs("Calendar access denied\n", stderr); exit(1) }
+    for (start, title) in targets {
+        let pred = store.predicateForEvents(withStart: start.addingTimeInterval(-1), end: start.addingTimeInterval(86400), calendars: nil)
+        var n = 0
+        var failure = ""
+        for evt in store.events(matching: pred) where evt.title == title && abs(evt.startDate.timeIntervalSince(start)) < 1 {
+            if let c = evt.calendar, c.type == .birthday || c.type == .subscription { continue }
+            do { try store.remove(evt, span: .thisEvent, commit: true); n += 1 }
+            catch { failure = error.localizedDescription }
+        }
+        print(n == 0 && !failure.isEmpty ? "ERR \(failure)" : "\(n)")
+    }
+}
+sema.wait()
+`
+
+// deleteEvent removes one event, matched by title + start time in every
+// calendar — a stored/derived Calendar value may be empty or renamed, so it
+// is deliberately not part of the match. "Nothing matched" is an error, so
+// callers can tell a real deletion from a silent no-op. Only the matching
+// occurrence of a recurring event is removed.
+func deleteEvent(e *models.Event) error {
+	return deleteEvents([]*models.Event{e})[0]
+}
+
+// deleteEvents removes many events with a single helper run. The result has
+// one entry per event, nil where it was deleted.
+func deleteEvents(events []*models.Event) []error {
+	errs := make([]error, len(events))
+	fail := func(err error) []error {
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+	var in strings.Builder
+	for _, e := range events {
+		title := strings.NewReplacer("\n", " ", "\r", " ").Replace(e.Title)
+		fmt.Fprintf(&in, "%s\t%s\n", e.StartTime.Format("2006-01-02T15:04:05-07:00"), title)
+	}
+	script := filepath.Join(filepath.Dir(scriptPath()), "delete_events.swift")
+	if err := os.MkdirAll(filepath.Dir(script), 0755); err != nil {
+		return fail(err)
+	}
+	if err := os.WriteFile(script, []byte(deleteScript), 0644); err != nil {
+		return fail(err)
+	}
+	cmd := exec.Command("swift", script)
+	cmd.Stdin = strings.NewReader(in.String())
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return err
+		return fail(fmt.Errorf("swift: %w: %s", err, strings.TrimSpace(stderr.String())))
 	}
-	if out == "0" {
-		return fmt.Errorf("no matching event found in any calendar (title %q, start %s)", e.Title, startISO)
+	return parseDeleteResult(string(out), events)
+}
+
+func parseDeleteResult(out string, events []*models.Event) []error {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	errs := make([]error, len(events))
+	for i, e := range events {
+		var res string
+		if i < len(lines) {
+			res = strings.TrimSpace(lines[i])
+		}
+		switch {
+		case strings.HasPrefix(res, "ERR "):
+			errs[i] = fmt.Errorf("delete %q: %s", e.Title, res[4:])
+		case res == "" || res == "0":
+			errs[i] = fmt.Errorf("no matching event found in any calendar (title %q, start %s)", e.Title, e.StartTime.Format("2006-01-02T15:04:05"))
+		}
 	}
-	return nil
+	return errs
 }
 
 // ListCalendars returns all calendar names from Apple Calendar, deduplicated.

@@ -34,6 +34,7 @@ func Serve() error {
 	s.AddTool(toolCreateEvent(), handleCreateEvent)
 	s.AddTool(toolUpdateEvent(), handleUpdateEvent)
 	s.AddTool(toolDeleteEvent(), confirmed(handleDeleteEvent))
+	s.AddTool(toolDeleteEvents(), confirmed(handleDeleteEvents))
 
 	return server.ServeStdio(s)
 }
@@ -153,6 +154,75 @@ func toolDeleteEvent() mcp.Tool {
 			mcp.Description("Calendar name — speeds up lookup"),
 		),
 	)
+}
+
+func toolDeleteEvents() mcp.Tool {
+	return mcp.NewTool("delete_events",
+		confirmParam,
+		mcp.WithDescription("Delete several calendar events in one go. List them to the user and get approval first."),
+		mcp.WithArray("events",
+			mcp.Required(),
+			mcp.Description("Events to delete"),
+			mcp.Items(map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"title": map[string]any{"type": "string"}, "date": map[string]any{"type": "string", "description": "YYYY-MM-DD"}},
+				"required":   []string{"title", "date"},
+			}),
+		),
+	)
+}
+
+func handleDeleteEvents(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	var args struct {
+		Events []struct {
+			Title string `json:"title"`
+			Date  string `json:"date"`
+		} `json:"events"`
+	}
+	if err := req.BindArguments(&args); err != nil || len(args.Events) == 0 {
+		return mcp.NewToolResultError("events must be a non-empty list of {title, date}"), nil
+	}
+	s, err := store.New(config.DBPath(), config.Shared())
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	defer s.Close()
+
+	var targets []*models.Event
+	var report []string
+	for _, a := range args.Events {
+		date, err := parseDate(a.Date)
+		if err != nil {
+			report = append(report, fmt.Sprintf("Skipped %q: invalid date %q", a.Title, a.Date))
+			continue
+		}
+		events, err := s.ListEvents(context.Background(), startOfDay(date), endOfDay(date))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		found := false
+		for i := range events {
+			if events[i].Title == a.Title {
+				targets = append(targets, &events[i])
+				found = true
+			}
+		}
+		if !found {
+			report = append(report, fmt.Sprintf("Not found: %q on %s", a.Title, a.Date))
+		}
+	}
+	if len(targets) > 0 {
+		for i, err := range calendar.DeleteEvents(targets) {
+			if err != nil {
+				report = append(report, "Failed: "+err.Error())
+				continue
+			}
+			_ = s.DeleteTwins(context.Background(), targets[i])
+			activity.Log("calctl", "deleted", targets[i].Title)
+			report = append(report, fmt.Sprintf("Deleted: %s (%s)", targets[i].Title, targets[i].StartTime.Format("2006-01-02")))
+		}
+	}
+	return mcp.NewToolResultText(strings.Join(report, "\n")), nil
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -409,7 +479,7 @@ func handleDeleteEvent(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToo
 	if err := calendar.DeleteEvent(target); err != nil {
 		return mcp.NewToolResultError("delete failed: " + err.Error()), nil
 	}
-	_ = s.DeleteByID(context.Background(), target.ID)
+	_ = s.DeleteTwins(context.Background(), target)
 	activity.Log("calctl", "deleted", target.Title)
 
 	return mcp.NewToolResultText(fmt.Sprintf("Deleted: %s on %s", title, date.Format("Mon, Jan 02 2006"))), nil
