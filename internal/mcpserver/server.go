@@ -201,21 +201,14 @@ func handleDeleteEvents(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		var matches []*models.Event
-		calendars := map[string]bool{}
-		for i := range events {
-			if events[i].Title == a.Title && (a.Calendar == "" || events[i].Calendar == a.Calendar) {
-				matches = append(matches, &events[i])
-				calendars[events[i].Calendar] = true
-			}
-		}
-		if len(calendars) > 1 {
-			report = append(report, fmt.Sprintf("Skipped %q on %s: it is in several calendars, name one", a.Title, a.Date))
-			continue
-		}
-		targets = append(targets, matches...)
-		if len(matches) == 0 {
+		target, n := oneMatch(events, a.Title, a.Calendar)
+		switch {
+		case target == nil:
 			report = append(report, fmt.Sprintf("Not found: %q on %s", a.Title, a.Date))
+		case n > 1:
+			report = append(report, fmt.Sprintf("Skipped %q on %s: %d events match, name the calendar or delete it in Calendar", a.Title, a.Date, n))
+		default:
+			targets = append(targets, target)
 		}
 	}
 	if len(targets) > 0 {
@@ -472,15 +465,12 @@ func handleDeleteEvent(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToo
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	var target *models.Event
-	for i := range events {
-		if events[i].Title == title && (calName == "" || events[i].Calendar == calName) {
-			target = &events[i]
-			break
-		}
-	}
+	target, n := oneMatch(events, title, calName)
 	if target == nil {
 		return mcp.NewToolResultError(fmt.Sprintf("event %q on %s not found in cache — run sync first", title, dateStr)), nil
+	}
+	if n > 1 {
+		return mcp.NewToolResultError(fmt.Sprintf("%d events called %q on %s: name the calendar, or delete it in Calendar", n, title, dateStr)), nil
 	}
 
 	if err := calendar.DeleteEvent(target); err != nil {
@@ -581,4 +571,20 @@ func calendarSuffix(cal string) string {
 		return ""
 	}
 	return " [" + cal + "]"
+}
+
+// oneMatch returns a matching event and how many different ones there are; the
+// same calendar and start twice is one event cached twice.
+func oneMatch(events []models.Event, title, cal string) (*models.Event, int) {
+	var first *models.Event
+	seen := map[string]bool{}
+	for i := range events {
+		if events[i].Title == title && (cal == "" || events[i].Calendar == cal) {
+			if first == nil {
+				first = &events[i]
+			}
+			seen[events[i].Calendar+"|"+events[i].StartTime.String()] = true
+		}
+	}
+	return first, len(seen)
 }
