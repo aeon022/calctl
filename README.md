@@ -356,6 +356,7 @@ Restart Claude Desktop after saving. `calctl` must be on your `PATH`.
 | `create_event` | `title`, `start`, `end`, `calendar`, `notes` | Create a new calendar event |
 | `update_event` | `title`, `date`, `new_title`, `start`, `end`, `location`, `notes`, `calendar` | Change an event; returns old and new values |
 | `delete_event` | `title`, `date` | Delete an event by title and date |
+| `delete_events` | `events`, `confirm` | Delete several events at once |
 
 ### AI Workflow Examples
 
