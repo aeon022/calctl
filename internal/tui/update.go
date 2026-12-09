@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"github.com/aeon022/missionctl-core/theme"
 	"strings"
 	"time"
 
@@ -22,6 +23,9 @@ func (m Model) browsing() bool {
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if c, ok := theme.Watch(msg); ok {
+		return m, c
+	}
 	switch msg := msg.(type) {
 
 	case tea.WindowSizeMsg:

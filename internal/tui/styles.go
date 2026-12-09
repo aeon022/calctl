@@ -162,7 +162,7 @@ func newFormInputs() [fCount]textinput.Model {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(loadEvents(0, 7), m.sp.Tick, loadLastSyncedCmd())
+	return tea.Batch(theme.WatchCmd(), loadEvents(0, 7), m.sp.Tick, loadLastSyncedCmd())
 }
 
 type lastSyncedLoadedMsg struct{ t time.Time }
